@@ -99,38 +99,99 @@ osdep_win32_process_creation_time(DWORD pid, FILETIME *creation)
 	return (found);
 }
 
-static int
-osdep_win32_find_child(HANDLE snapshot, DWORD parent,
-    const FILETIME *parent_creation, DWORD *child, FILETIME *child_creation)
-{
-	PROCESSENTRY32W	entry;
-
-	memset(&entry, 0, sizeof entry);
-	entry.dwSize = sizeof entry;
-	if (!Process32FirstW(snapshot, &entry))
-		return (0);
-	do {
-		if (entry.th32ParentProcessID != parent ||
-		    entry.th32ProcessID == parent ||
-		    osdep_win32_is_console_host(&entry))
-			continue;
-		/* A parent PID in the snapshot can refer to an older process. */
-		if (!osdep_win32_process_creation_time(entry.th32ProcessID,
-		    child_creation) ||
-		    CompareFileTime(child_creation, parent_creation) < 0)
-			continue;
-		*child = entry.th32ProcessID;
-		return (1);
-	} while (Process32NextW(snapshot, &entry));
-	return (0);
-}
-
 /* These helpers run on the server thread. Reuse a bounded-age process
  * snapshot, and never refresh it in the middle of format expansion. */
 static HANDLE osdep_win32_snapshot = INVALID_HANDLE_VALUE;
 static ULONGLONG osdep_win32_snapshot_at;
 static int osdep_win32_snapshot_ready;
 static u_int osdep_win32_format_depth;
+
+struct osdep_win32_child {
+	DWORD	parent;
+	DWORD	pid;
+	size_t	order;
+};
+static struct osdep_win32_child	*osdep_win32_children;
+static size_t			 osdep_win32_nchildren;
+static int			 osdep_win32_children_ready;
+
+/* Retain the snapshot order within each group of siblings. */
+static int
+osdep_win32_child_cmp(const void *a, const void *b)
+{
+	const struct osdep_win32_child	*left = a, *right = b;
+
+	if (left->parent != right->parent)
+		return (left->parent < right->parent ? -1 : 1);
+	if (left->order == right->order)
+		return (0);
+	return (left->order < right->order ? -1 : 1);
+}
+
+/* Only formats that look up an active process need this index. */
+static int
+osdep_win32_index_children(void)
+{
+	PROCESSENTRY32W		 entry;
+	size_t			 n = 0, capacity = 0;
+
+	memset(&entry, 0, sizeof entry);
+	entry.dwSize = sizeof entry;
+	if (!Process32FirstW(osdep_win32_snapshot, &entry))
+		return (0);
+	do {
+		if (entry.th32ProcessID == entry.th32ParentProcessID ||
+		    osdep_win32_is_console_host(&entry))
+			continue;
+		if (n == capacity) {
+			capacity = capacity == 0 ? 64 : capacity * 2;
+			osdep_win32_children = xreallocarray(osdep_win32_children,
+			    capacity, sizeof *osdep_win32_children);
+		}
+		osdep_win32_children[n].parent = entry.th32ParentProcessID;
+		osdep_win32_children[n].pid = entry.th32ProcessID;
+		osdep_win32_children[n].order = n;
+		n++;
+	} while (Process32NextW(osdep_win32_snapshot, &entry));
+	if (n > 1)
+		qsort(osdep_win32_children, n, sizeof *osdep_win32_children,
+		    osdep_win32_child_cmp);
+	osdep_win32_nchildren = n;
+	osdep_win32_children_ready = 1;
+	return (1);
+}
+
+static int
+osdep_win32_find_child(DWORD parent, const FILETIME *parent_creation,
+    DWORD *child, FILETIME *child_creation)
+{
+	const struct osdep_win32_child	*entry;
+	size_t				 low = 0, high, mid, i;
+
+	if (!osdep_win32_children_ready && !osdep_win32_index_children())
+		return (0);
+	high = osdep_win32_nchildren;
+	while (low < high) {
+		mid = low + (high - low) / 2;
+		if (osdep_win32_children[mid].parent < parent)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	for (i = low; i < osdep_win32_nchildren; i++) {
+		entry = &osdep_win32_children[i];
+		if (entry->parent != parent)
+			break;
+		/* A parent PID in the snapshot can refer to an older process. */
+		if (!osdep_win32_process_creation_time(entry->pid,
+		    child_creation) ||
+		    CompareFileTime(child_creation, parent_creation) < 0)
+			continue;
+		*child = entry->pid;
+		return (1);
+	}
+	return (0);
+}
 
 static void
 osdep_win32_refresh_snapshot(void)
@@ -142,6 +203,9 @@ osdep_win32_refresh_snapshot(void)
 		return;
 	if (osdep_win32_snapshot != INVALID_HANDLE_VALUE)
 		CloseHandle(osdep_win32_snapshot);
+	free(osdep_win32_children);
+	osdep_win32_children = NULL;
+	osdep_win32_children_ready = 0;
 	osdep_win32_snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	/* Back off after failures too; date the cache after the slow call. */
 	osdep_win32_snapshot_at = GetTickCount64();
@@ -177,8 +241,8 @@ osdep_win32_active_pid(DWORD pid)
 		return (pid);
 
 	for (i = 0; i < 64; i++) {
-		if (!osdep_win32_find_child(osdep_win32_snapshot, pid,
-		    &parent_creation, &child, &child_creation))
+		if (!osdep_win32_find_child(pid, &parent_creation, &child,
+		    &child_creation))
 			break;
 		pid = child;
 		parent_creation = child_creation;
